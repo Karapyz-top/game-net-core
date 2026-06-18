@@ -4,6 +4,7 @@ WebSocket / real-time apps on Pydantic + orjson.
 """
 
 import asyncio
+import inspect
 import logging
 from datetime import datetime
 from decimal import Decimal
@@ -175,7 +176,7 @@ class MessageMapHandlerBase(AsyncExceptionCallback):
                 self.on_unknown_message(msg, **kwargs)
             )
 
-        if asyncio.iscoroutinefunction(handler_func):
+        if inspect.iscoroutinefunction(handler_func):
             return self.create_task(
                 handler_func(self, msg, *args, **kwargs)
             )

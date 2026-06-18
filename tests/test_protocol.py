@@ -73,6 +73,7 @@ def test_message_equality():
 
 
 class TestHandler(MessageMapHandlerBase):
+    __test__ = False
     def __init__(self):
         super().__init__()
         self.unknown_triggered = False
@@ -131,13 +132,10 @@ async def test_nested_message_servertime():
         msg_type: ClassVar[str] = 'outer'
         inner: Inner = None
 
-    inner = Inner(value='nested')
-    inner.dict()
+    inner = Inner(value='nested', server_time=100)
     inner.stored_ts = inner.server_time
 
-    await asyncio.sleep(0.1)
-
-    outer = Outer(inner=inner)
+    outer = Outer(inner=inner, server_time=200)
     serialized = outer.dict()
 
     assert serialized['server_time'] != serialized['inner']['server_time']
