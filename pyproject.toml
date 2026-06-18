@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=64", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "game-net-core"
+version = "0.1.0"
+description = "Async networking core for multiplayer games — message protocol, task scheduler, and handler framework"
+authors = [{name = "Artem Sushko"}]
+license = {text = "MIT"}
+requires-python = ">=3.9"
+dependencies = [
+    "pydantic>=1.9,<2",
+    "orjson>=3.6",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=7",
+    "pytest-asyncio>=0.21",
+]
+
+[tool.setuptools.packages.find]
+where = ["."]
