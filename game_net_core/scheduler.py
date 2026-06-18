@@ -1,150 +1,175 @@
-"""
-Scheduler — per-loop fire-and-forget task manager.
-Tracks tasks, provides graceful shutdown, reports exceptions.
-"""
+"""Per-event-loop fire-and-forget task management with exception reporting."""
+
+from __future__ import annotations
 
 import asyncio
 import logging
 import traceback
-from io import StringIO
-from typing import Dict
+from typing import Any, ClassVar, Coroutine, Dict, Optional, Set
 
 logger = logging.getLogger('game_net_core.scheduler')
 
+Coro = Coroutine[Any, Any, Any]
+
 
 class Scheduler:
-    """Per-loop task tracker. Ensures tasks are cancelled on shutdown."""
+    """Tracks fire-and-forget tasks for one event loop and cancels them on shutdown."""
 
-    loop_schedulers: Dict[asyncio.AbstractEventLoop, 'Scheduler'] = {}
+    _loop_schedulers: ClassVar[Dict[asyncio.AbstractEventLoop, 'Scheduler']] = {}
 
-    def __init__(self, loop):
-        self.tasks = set()
-        self.loop = loop
+    def __init__(self, loop: asyncio.AbstractEventLoop) -> None:
+        self._loop = loop
+        self._tasks: Set[asyncio.Task[Any]] = set()
+        self._closed = False
 
-    def __del__(self):
-        if self.tasks:
-            logger.error(
-                f'Scheduler for loop {self.loop} destroyed, '
-                f'but had unfinished tasks'
-            )
+    @property
+    def loop(self) -> asyncio.AbstractEventLoop:
+        return self._loop
 
-    def adopt_running_task(self, task):
-        if self.tasks is None:
-            logger.warning('Attempt to add task after shutdown, cancelling...')
-            task.cancel()
-            return
-        self.tasks.add(task)
-        task.add_done_callback(self.tasks.discard)
+    @property
+    def closed(self) -> bool:
+        return self._closed
 
-    def create_task(self, coro) -> asyncio.Task:
-        task = self.loop.create_task(coro)
+    def __len__(self) -> int:
+        return len(self._tasks)
+
+    def create_task(self, coro: Coro) -> asyncio.Task[Any]:
+        """Schedule *coro* and track the resulting task."""
+        task = self._loop.create_task(coro)
         self.adopt_running_task(task)
         return task
 
-    async def _shutdown(self):
-        if self.tasks is None:
-            logger.warning('Already stopped')
+    def adopt_running_task(self, task: asyncio.Task[Any]) -> None:
+        """Take ownership of *task*; after shutdown it is cancelled instead."""
+        if self._closed:
+            logger.warning('Scheduler for loop %r is closed; cancelling task', self._loop)
+            task.cancel()
             return
-        tasks = self.tasks
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+
+    async def shutdown(self, *, timeout: Optional[float] = None) -> None:
+        """Cancel every tracked task and wait for them to unwind (idempotent)."""
+        if self._closed:
+            return
+        self._closed = True
+        tasks = list(self._tasks)
         for task in tasks:
             task.cancel()
-        self.tasks = None
-        await asyncio.gather(*tasks, return_exceptions=True)
+        if not tasks:
+            return
+        gathered = asyncio.gather(*tasks, return_exceptions=True)
+        if timeout is None:
+            await gathered
+            return
+        try:
+            await asyncio.wait_for(gathered, timeout)
+        except asyncio.TimeoutError:
+            still_running = sum(not task.done() for task in tasks)
+            logger.warning('Scheduler shutdown timed out; %d task(s) still running', still_running)
 
     @classmethod
-    def instance(cls, loop=None):
+    def instance(cls, loop: Optional[asyncio.AbstractEventLoop] = None) -> 'Scheduler':
+        """Return the scheduler for *loop* (defaulting to the running loop)."""
         if loop is None:
             loop = asyncio.get_running_loop()
-        try:
-            return cls.loop_schedulers[loop]
-        except KeyError:
-            logger.info(f'Starting new scheduler for loop {loop}...')
-            scheduler = Scheduler(loop)
-            cls.loop_schedulers[loop] = scheduler
-            return scheduler
+        scheduler = cls._loop_schedulers.get(loop)
+        if scheduler is None:
+            scheduler = cls(loop)
+            cls._loop_schedulers[loop] = scheduler
+        return scheduler
 
     @classmethod
-    async def stop(cls, loop):
-        logger.info(f'Stopping scheduler for loop {loop}...')
-        try:
-            scheduler = cls.loop_schedulers.pop(loop)
-        except KeyError:
-            logger.warning(
-                f'stop was called for loop {loop}, '
-                f'but scheduler does not exist'
-            )
+    async def stop(
+        cls,
+        loop: Optional[asyncio.AbstractEventLoop] = None,
+        *,
+        timeout: Optional[float] = None,
+    ) -> None:
+        """Shut down and forget the scheduler for *loop*."""
+        if loop is None:
+            loop = asyncio.get_running_loop()
+        scheduler = cls._loop_schedulers.pop(loop, None)
+        if scheduler is None:
+            logger.warning('stop() called for loop %r with no scheduler', loop)
             return
-        await scheduler._shutdown()
+        await scheduler.shutdown(timeout=timeout)
 
 
 class AsyncExceptionCallback:
-    """Mixin that adds managed fire-and-forget task creation.
+    """Mixin: managed fire-and-forget tasks that report exceptions to a handler.
 
-    Tasks tracked by per-loop Scheduler; exceptions go to
-    *task_done_handler* (override to customise).
+    Exceptions are routed to :meth:`task_done_handler` with the stack captured where
+    the task was created. Override the handler to forward to Sentry, metrics, etc.
     """
 
-    def __init__(self, *args, **kwargs):
+    def __init__(self, *args: object, **kwargs: object) -> None:
         super().__init__()
-        self.__scheduler = None
-        self.__stacks = {}
+        self._scheduler: Optional[Scheduler] = None
+        self._creation_stacks: Dict[int, str] = {}
 
-    def task_done_handler(self, task, ex):
-        """Override for custom exception handling (e.g. Sentry)."""
-        logger.exception('Task raised exception', exc_info=ex)
+    def task_done_handler(
+        self,
+        task: asyncio.Task[Any],
+        exc: BaseException,
+        *,
+        creation_stack: Optional[str] = None,
+    ) -> None:
+        """Handle an exception raised by a scheduled task. Override to customise."""
+        logger.error(
+            'Scheduled task raised %r. Created at:\n%s',
+            exc,
+            creation_stack or '<stack unavailable>',
+            exc_info=exc,
+        )
 
-    def _done_callback(self, task):
+    def _done_callback(self, task: asyncio.Task[Any]) -> None:
+        creation_stack = self._creation_stacks.pop(id(task), None)
         try:
-            ex = task.exception()
+            exc = task.exception()
         except asyncio.CancelledError:
-            logger.debug('Scheduled task has been cancelled')
             return
-        if not ex:
+        if exc is None:
             return
         try:
-            self.task_done_handler(task, ex)
+            self.task_done_handler(task, exc, creation_stack=creation_stack)
         except Exception:
-            logger.exception('Handler raised an exception')
+            logger.exception('task_done_handler itself raised')
 
-    def _get_scheduler(self):
-        if self.__scheduler is None:
+    def _get_scheduler(self) -> Scheduler:
+        if self._scheduler is None:
             try:
-                self.__scheduler = Scheduler.instance()
-            except RuntimeError as ex:
+                self._scheduler = Scheduler.instance()
+            except RuntimeError as exc:
                 raise RuntimeError(
-                    'This class can only be instantiated '
-                    'from a running asyncio loop'
-                ) from ex
-        return self.__scheduler
+                    'AsyncExceptionCallback can only be used from a running event loop'
+                ) from exc
+        return self._scheduler
 
-    def create_task(self, coro):
-        """Schedule *coro* as a fire-and-forget task."""
+    def create_task(self, coro: Coro) -> asyncio.Task[Any]:
+        """Schedule *coro* as a tracked fire-and-forget task."""
         task = self._get_scheduler().create_task(coro)
-        self.__stacks[id(task)] = traceback.format_stack()
+        self._creation_stacks[id(task)] = ''.join(traceback.format_stack()[:-1])
         task.add_done_callback(self._done_callback)
         return task
 
-    def adopt_running_task(self, task):
-        """Take ownership of an externally created task."""
+    def adopt_running_task(self, task: asyncio.Task[Any]) -> None:
+        """Take ownership of an externally created *task*."""
         self._get_scheduler().adopt_running_task(task)
         task.add_done_callback(self._done_callback)
 
 
-def _simple_done_callback(task):
+def _log_task_exception(task: asyncio.Task[Any]) -> None:
     try:
-        ex = task.exception()
+        exc = task.exception()
     except asyncio.CancelledError:
-        logger.debug('Scheduled task has been cancelled')
         return
-    if ex:
-        logger.exception('Task raised exception', exc_info=ex)
+    if exc is not None:
+        logger.error('Scheduled task raised %r', exc, exc_info=exc)
 
 
-def create_task(coro, loop=None):
-    """Standalone fire-and-forget helper."""
-    task_creator = Scheduler.instance(loop)
-    if loop is None:
-        loop = task_creator.loop
-    task = task_creator.create_task(coro)
-    task.add_done_callback(_simple_done_callback)
-    return task, loop
+def create_task(coro: Coro, loop: Optional[asyncio.AbstractEventLoop] = None) -> asyncio.Task[Any]:
+    """Standalone fire-and-forget helper backed by the per-loop scheduler."""
+    task = Scheduler.instance(loop).create_task(coro)
+    task.add_done_callback(_log_task_exception)
+    return task

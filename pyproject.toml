@@ -6,11 +6,27 @@ build-backend = "setuptools.build_meta"
 name = "game-net-core"
 version = "0.1.0"
 description = "Async networking core for multiplayer games — message protocol, task scheduler, and handler framework"
+readme = "README.md"
 authors = [{name = "Artem Sushko"}]
 license = {text = "MIT"}
 requires-python = ">=3.9"
+keywords = ["asyncio", "websocket", "protocol", "multiplayer", "realtime", "game-server"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Framework :: AsyncIO",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Games/Entertainment",
+    "Topic :: System :: Networking",
+    "Typing :: Typed",
+]
 dependencies = [
-    "pydantic>=1.9,<2",
+    "pydantic>=2,<3",
     "orjson>=3.6",
 ]
 
@@ -18,7 +34,52 @@ dependencies = [
 dev = [
     "pytest>=7",
     "pytest-asyncio>=0.21",
+    "pytest-cov>=4",
+    "mypy>=1.8",
+    "ruff>=0.4",
 ]
+
+[project.urls]
+Homepage = "https://github.com/karapyz/game-net-core"
+Repository = "https://github.com/karapyz/game-net-core"
 
 [tool.setuptools.packages.find]
 where = ["."]
+include = ["game_net_core*"]
+
+[tool.setuptools.package-data]
+game_net_core = ["py.typed"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+testpaths = ["tests"]
+addopts = "-q"
+
+[tool.coverage.run]
+source = ["game_net_core"]
+branch = true
+
+[tool.coverage.report]
+show_missing = true
+exclude_lines = ["pragma: no cover", "if TYPE_CHECKING:", "raise NotImplementedError"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py39"
+extend-exclude = [".claude"]
+
+[tool.ruff.lint]
+# No pyupgrade (UP): the package keeps typing.Optional/Dict so runtime annotation
+# evaluation (Pydantic fields) stays safe on Python 3.9.
+select = ["E", "F", "I", "B", "C4", "SIM", "RUF"]
+
+[tool.ruff.format]
+quote-style = "single"
+
+[tool.mypy]
+# python_version is intentionally unset so mypy assumes the running interpreter;
+# real 3.9 compatibility is verified by the CI matrix running ruff + pytest.
+strict = true
+warn_unused_ignores = true
+warn_redundant_casts = true
+files = ["game_net_core"]
